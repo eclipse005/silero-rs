@@ -1,13 +1,12 @@
-//! Silero VAD（v6.2.3 包内置 jit 模型）纯 Rust 移植 —— host CPU 路径，16k/8k 双配置。
+//! Silero VAD（v6.3 包内置 jit 模型）纯 Rust 移植 —— host CPU 路径，16k/8k 双配置。
 //!
 //! 语义来源：`silero_vad.jit` 的 TorchScript 反编译（phase0 阶段逐模块 dump 确认）。
-//! ONNX 变体（op15/op16/op18/openvino/sequence）与 jit 逐位同权重（已验证），
+//! ONNX 变体（op15/op16/sequence）与 jit 逐位同权重（已验证），
 //! 仅 context/state 的管理位置不同（外部 vs 内部），逐帧数学一致。
 //!
-//! 权重来源（export_for_rust.py / models/）：
+//! 权重来源（export_for_rust.py）：
 //! - W_A `ref/silero_vad_16k_jit.safetensors`：jit16k + 全部 ONNX 变体共享
-//! - W_B `ref/weights_half16k.safetensors`：half.onnx（独立权重集）
-//! - W_C `models/silero_vad_16k.safetensors`：tinygrad 权重（键名即规范格式）
+//! - W_C `src/silero_vad/data/silero_vad_16k.safetensors`：tinygrad 权重（键名即规范格式）
 //! - W_8k `ref/weights_jit8k.safetensors`：jit 8k 分支
 
 pub mod chunk;
@@ -137,7 +136,7 @@ impl Weights {
     }
 
     /// 内嵌官方 16k 权重（crate 开箱即用；由 wgpu/export_for_rust.py 从
-    /// models/silero_vad.jit 导出，与 Python 原版逐位同权重）。
+    /// 上游 src/silero_vad/data/silero_vad.jit 导出，与 Python 原版逐位同权重）。
     pub fn embedded_16k() -> Result<Self, Box<dyn std::error::Error>> {
         Self::from_bytes(include_bytes!("../assets/silero_vad_16k_jit.safetensors"))
     }
@@ -173,9 +172,13 @@ fn simd_enabled() -> bool {
     })
 }
 
+/// # Safety
+/// 调用方必须保证 CPU 支持 `avx2` + `fma`，且 `a.len() <= b.len()`。
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: 函数体全在 unsafe 边界内，下面的 intrinsic 调用即其用途。
+    unsafe {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps};
     let n = a.len();
     // 4 路独立累加器：打破单链 FMA 延迟（256 点积从 32 拍串行降为 8 拍×4 路并行）。
@@ -208,13 +211,19 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 1;
     }
     s + tail
+    }
 }
 
 /// STFT 专用：re/im 两输出共享 win 加载（3 load/拍代替 4），各自 4 路累加链，
 /// 分块与 [`dot_avx2`] 完全一致 → 每个输出的累加顺序与单独调用 dot 相同。
+///
+/// # Safety
+/// 调用方必须保证 CPU 支持 `avx2` + `fma`，且 `bre.len() >= win.len()`、`bim.len() >= win.len()`。
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot2_avx2(win: &[f32], bre: &[f32], bim: &[f32]) -> (f32, f32) {
+    // SAFETY: 同上，intrinsic 调用全在本函数 unsafe 边界内。
+    unsafe {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps};
     let n = win.len();
     let (mut r0, mut r1, mut r2, mut r3) = (
@@ -261,6 +270,7 @@ unsafe fn dot2_avx2(win: &[f32], bre: &[f32], bim: &[f32]) -> (f32, f32) {
         k += 1;
     }
     (re + tre, im + tim)
+    }
 }
 
 fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
@@ -489,6 +499,10 @@ fn conv3_t(
 /// （旧版每输出 3 次 dot = 3 次水平归约，归约开销是 conv1 的大头）。
 /// 每 k 内 ic 分块顺序与 [`dot_avx2`] 相同；k 间顺序接续；尾部标量累加；
 /// 最终 `(b + h0) + ((h1 + h2) + h3) + tail`。累加顺序与旧版不同（ULP 级）。
+///
+/// # Safety
+/// 调用方必须保证 CPU 支持 `avx2` + `fma`，且 `input_t.len() >= t_in * ic`、
+/// `wt.len() >= oc * 3 * ic`、`b.len() >= oc`、`out_t.len() >= t_out * oc`。
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn conv3_t_avx2(
@@ -503,6 +517,8 @@ unsafe fn conv3_t_avx2(
     oc: usize,
     out_t: &mut [f32],
 ) {
+    // SAFETY: 同上，intrinsic 调用全在本函数 unsafe 边界内。
+    unsafe {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps};
     for t in 0..t_out {
         for co in 0..oc {
@@ -543,6 +559,7 @@ unsafe fn conv3_t_avx2(
             let v = (b[co] + h0) + ((hsum(a1) + hsum(a2)) + hsum(a3)) + tail;
             out_t[t * oc + co] = if relu && v < 0.0 { 0.0 } else { v };
         }
+    }
     }
 }
 

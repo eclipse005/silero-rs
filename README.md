@@ -1,12 +1,12 @@
 # silero-rs
 
-[Silero VAD](https://github.com/snakers4/silero-vad) (v6.2.3 model) ported to Rust — dependency-free hand-written kernels, host CPU (SIMD) and GPU (wgpu: Vulkan/Metal/DX12) backends, **speech-timestamp identical to the Python original**.
+[Silero VAD](https://github.com/snakers4/silero-vad) (v6.3 model) ported to Rust — dependency-free hand-written kernels, host CPU (SIMD) and GPU (wgpu: Vulkan/Metal/DX12) backends, **speech-timestamp identical to the Python original**.
 
 Use it as a library (official 16k weights embedded) or as a cross-platform CLI.
 
 ## Highlights
 
-- **Aligned with the original** — timestamps are bit-exact vs the Python implementation (gate-verified across 10 model variants and real-media four-way checks: original CPU/CUDA vs Rust CPU/wgpu); per-frame probabilities stay within the f32 feedback-noise class.
+- **Aligned with the original** — timestamps are bit-exact vs the Python implementation (gate-verified across 7 model variants and real-media four-way checks: original CPU/CUDA vs Rust CPU/wgpu); per-frame probabilities stay within the f32 feedback-noise class.
 - **No ML runtime** — no libtorch, no ONNX runtime, no Python. STFT-as-conv encoder → conv stack → LSTM → head, all hand-written.
 - **Fast** — RTFx (× realtime, 16k, single thread): CPU ≈ 500–900 (AVX2+FMA), GPU batched ≈ 800–900, vs ≈ 90–120 for the original Python.
 - **Cross-platform** — x86-64 (runtime SIMD detection, scalar fallback) and GPU via wgpu; backend selectable with `SILERO_BACKEND`.
@@ -47,7 +47,7 @@ Input: 8k/16k mono WAV (GPU backend is 16k-only). Resample other rates first.
 
 `cargo test` runs an API smoke test on the embedded weights plus `tests/math_parity.rs`,
 which exercises the transcendental layer on a **real GPU**. The full gate compares frozen
-golden outputs against 10 model variants (G1: probabilities within the documented f32 noise bound,
+golden outputs against 7 model variants (G1: probabilities within the documented f32 noise bound,
 G2: timestamps exactly equal) and a real-media four-way alignment — see `src/bin/gate.rs`,
 `src/bin/align.rs` and the Python tooling (`export_for_rust.py`, `variant_baselines.py`,
 `video_golden.py`). Regenerating goldens requires the upstream Python repo

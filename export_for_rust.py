@@ -17,18 +17,26 @@ import sys
 import numpy as np
 import torch
 
-# 上游 Python 仓库（含 models/ 与 src/silero_vad），可用环境变量覆盖
+# 上游 Python 仓库，可用环境变量覆盖
 PY_REPO = os.environ.get("SILERO_PY_REPO", r"D:\silero-vad")
 ROOT = PY_REPO
 REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ref")
 GATE = os.path.join(REF, "gate")
 
+# 权威模型目录：v6.3 起上游把模型收进包里（src/silero_vad/data/），
+# 旧的顶层 models/ 已从仓库移除且被 .gitignore——不要用本机残留的旧版本。
+DATA = os.path.join(ROOT, "src", "silero_vad", "data")
+
+
+def model_path(name):
+    p = os.path.join(DATA, name)
+    if os.path.exists(p):
+        return p
+    raise FileNotFoundError(f"{name}: {p}")
+
 
 def dump_weights():
-    m = torch.jit.load(
-        os.path.join(ROOT, "models", "silero_vad.jit"),
-        map_location="cpu",
-    )
+    m = torch.jit.load(model_path("silero_vad.jit"), map_location="cpu")
     enc = list(m._model.encoder.children())
     tensors = {
         "stft_conv.weight": m._model.stft.forward_basis_buffer,
@@ -60,45 +68,17 @@ def dump_weights():
 
 
 def dump_variant_weights():
-    """W_B: half.onnx（独立权重集）；W_8k: jit 的 8k 分支。
+    """W_8k: jit 的 8k 分支。
 
-    W_A = silero_vad_16k_jit.safetensors（op15/op16/op18/openvino/sequence 共享）。
-    W_C = models/silero_vad_16k.safetensors（键名已是规范格式，Rust 直接读）。
+    W_A = silero_vad_16k_jit.safetensors（op15/op16/sequence 共享）。
+    W_C = src/silero_vad/data/silero_vad_16k.safetensors（键名已是规范格式，Rust 直接读）。
+
+    v6.3 起上游删除了 half / op18_ifless / openvino 三个 ONNX 模型，已不再导出/门禁。
     """
-    import onnx
-    from onnx import numpy_helper
     from safetensors.torch import save_file
 
-    # W_B: half.onnx
-    og = onnx.load(os.path.join(ROOT, "models", "silero_vad_half.onnx"))
-    inits = {i.name: numpy_helper.to_array(i) for i in og.graph.initializer}
-    keymap = {
-        "stft_conv.weight": "stft.forward_basis_buffer",
-        "conv1.weight": "encoder.0.reparam_conv.weight",
-        "conv1.bias": "encoder.0.reparam_conv.bias",
-        "conv2.weight": "encoder.1.reparam_conv.weight",
-        "conv2.bias": "encoder.1.reparam_conv.bias",
-        "conv3.weight": "encoder.2.reparam_conv.weight",
-        "conv3.bias": "encoder.2.reparam_conv.bias",
-        "conv4.weight": "encoder.3.reparam_conv.weight",
-        "conv4.bias": "encoder.3.reparam_conv.bias",
-        "lstm_cell.weight_ih": "decoder.rnn.weight_ih",
-        "lstm_cell.weight_hh": "decoder.rnn.weight_hh",
-        "lstm_cell.bias_ih": "decoder.rnn.bias_ih",
-        "lstm_cell.bias_hh": "decoder.rnn.bias_hh",
-        "final_conv.weight": "decoder.decoder.2.weight",
-        "final_conv.bias": "decoder.decoder.2.bias",
-    }
-    tensors = {}
-    for ck, ok in keymap.items():
-        v = inits[ok]
-        tensors[ck] = torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32))
-    out = os.path.join(REF, "weights_half16k.safetensors")
-    save_file(tensors, out)
-    print(f"weights -> {out} ({os.path.getsize(out)} bytes)")
-
     # W_8k: jit 8k 分支
-    m8 = torch.jit.load(os.path.join(ROOT, "models", "silero_vad.jit"), map_location="cpu")._model_8k
+    m8 = torch.jit.load(model_path("silero_vad.jit"), map_location="cpu")._model_8k
     enc8 = list(m8.encoder.children())
     t8 = {
         "stft_conv.weight": m8.stft.forward_basis_buffer,

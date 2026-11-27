@@ -3,14 +3,19 @@
 每个变体用"原版自己的驱动方式"跑 12 个 16k 夹具（8k 变体用 aepyx_8k.wav）：
   jit16k / jit8k        torch jit（内部 context 管理）
   op16_16k / op16_8k    OnnxWrapper 语义（外部 context + state 每帧进出 + sr）
-  op15 / op18 / half / openvino   同 op16 语义（half/openvino 无 sr 输入）
+  op15                 同 op16 语义
   sequence              SileroVADSequence 语义（≤512 帧/次调用，h/c 状态）
-  st16k                 tinygrad 架构（torch 重建）+ models/silero_vad_16k.safetensors
+  st16k                 tinygrad 架构（torch 重建）+ src/silero_vad/data/silero_vad_16k.safetensors
+
+v6.3：op18_ifless / openvino_16k / half 已被上游删除（连同 openvino 转换脚本），不再入镜。
 
 输出：
   wgpu/ref/gate/<variant>/<fixture>.probs.f32 / .ts.i64（Rust 门禁输入）
   wgpu/ref/baseline_results.json 增补 per-variant RTFx
 """
+
+# 本地工具脚本：silero_vad 由 sys.path 注入；onnxruntime Session / torch 子模块属性为动态类型。
+# pyright: reportMissingImports=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false, reportIndexIssue=false, reportCallIssue=false, reportArgumentType=false
 
 import glob
 import json
@@ -28,9 +33,17 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 import torch  # noqa: E402
 from silero_vad.utils_vad import get_speech_timestamps_from_probs  # noqa: E402
 
-M = os.path.join(ROOT, "models")
+M = os.path.join(ROOT, "src", "silero_vad", "data")
 REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ref")
 N_RUNS, WARMUP = 5, 1
+
+
+def mpath(name):
+    """v6.3 起模型收在上游 src/silero_vad/data/，不要用本机 models/ 遗留旧版本。"""
+    p = os.path.join(M, name)
+    if not os.path.exists(p):
+        raise FileNotFoundError(f"{name}: {p}")
+    return p
 
 
 def read_wav(path):
@@ -152,7 +165,7 @@ def make_st16k():
     """torch 重建 tinygrad 架构 + W_C 权重（外部 context/hc 状态）。"""
     from safetensors.torch import load_file
 
-    st = load_file(os.path.join(M, "silero_vad_16k.safetensors"))
+    st = load_file(mpath("silero_vad_16k.safetensors"))
     st = {k: v.contiguous() for k, v in st.items()}
 
     class Tiny(torch.nn.Module):
@@ -213,21 +226,18 @@ def stream_st16k(m, wav):
 
 # ---------- 主流程 ----------
 
-VARIANTS_16K = ["jit16k", "op16_16k", "op15", "op18", "sequence", "half", "openvino", "st16k"]
+VARIANTS_16K = ["jit16k", "op16_16k", "op15", "sequence", "st16k"]
 VARIANTS_8K = ["jit8k", "op16_8k"]
 
 
 def build_sessions():
     s = {}
     torch.set_num_threads(1)
-    s["jit16k"] = torch.jit.load(os.path.join(M, "silero_vad.jit"), map_location="cpu")
+    s["jit16k"] = torch.jit.load(mpath("silero_vad.jit"), map_location="cpu")
     s["jit8k"] = s["jit16k"]
-    s["op16_16k"] = OrtStream(os.path.join(M, "silero_vad.onnx"), 16000)
-    s["op16_8k"] = OrtStream(os.path.join(M, "silero_vad.onnx"), 8000)
-    s["op15"] = OrtStream(os.path.join(M, "silero_vad_16k_op15.onnx"), 16000)
-    s["op18"] = OrtStream(os.path.join(M, "silero_vad_op18_ifless.onnx"), 16000)
-    s["half"] = OrtStream(os.path.join(M, "silero_vad_half.onnx"), 16000)
-    s["openvino"] = OrtStream(os.path.join(M, "silero_vad_openvino_16k.onnx"), 16000)
+    s["op16_16k"] = OrtStream(mpath("silero_vad.onnx"), 16000)
+    s["op16_8k"] = OrtStream(mpath("silero_vad.onnx"), 8000)
+    s["op15"] = OrtStream(mpath("silero_vad_16k_op15.onnx"), 16000)
     s["sequence"] = make_sequence_sess()
     s["st16k"] = make_st16k()
     return s

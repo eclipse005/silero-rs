@@ -1,4 +1,4 @@
-//! `get_speech_timestamps_from_probs` 的逐行移植（utils_vad.py L421-588）。
+//! `get_speech_timestamps_from_probs` 的逐行移植（utils_vad.py L421-588，含 PR#813）。
 //! 目标是与 Python 版在相同概率序列下产出**完全一致**的时间戳（G2 门槛）。
 //! 默认参数与 Python 一致；返回 (start, end) 样本坐标对（return_seconds=False）。
 
@@ -129,10 +129,16 @@ pub fn speech_timestamps_from_probs(
             } else {
                 let s = cur_start.take().unwrap();
                 speeches.push((s, cur_sample));
+                // PR#813：切割点不在停顿内（temp_end==0 且未低于退出阈值）说明语音仍在
+                // 继续，下一段从切割点开始；否则该窗口的语音会被两段共同丢掉。
+                if temp_end != 0 || (prob as f64) < neg_threshold {
+                    triggered = false;
+                } else {
+                    cur_start = Some(cur_sample);
+                }
                 prev_end = 0;
                 next_start = 0;
                 temp_end = 0;
-                triggered = false;
                 possible_ends.clear();
                 continue;
             }

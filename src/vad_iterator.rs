@@ -1,4 +1,4 @@
-//! 原版 `VADIterator`（utils_vad.py，v6.2.3 + PR#805 后的 master）的逐行移植
+//! 原版 `VADIterator`（utils_vad.py，v6.3 + PR#805/#818 后的 master）的逐行移植
 //! —— 增量式流状态机。
 //!
 //! 与离线版 [`crate::timestamps`] 的区别：VADIterator 每喂一个窗口就增量输出
@@ -30,6 +30,10 @@ pub struct VadIterator {
     triggered: bool,
     temp_end: i64,
     current_sample: i64,
+    /// 上一段已发出的终点（PR#818）：左 pad 不得回填到它之前，否则
+    /// speech_pad_ms > min_silence_duration_ms/2 时两段会重叠。
+    /// 保留未取整值，与原版一致（事件输出时才 int()）。
+    last_speech_end: f64,
 }
 
 impl VadIterator {
@@ -58,6 +62,7 @@ impl VadIterator {
             triggered: false,
             temp_end: 0,
             current_sample: 0,
+            last_speech_end: 0.0,
         })
     }
 
@@ -74,6 +79,7 @@ impl VadIterator {
         self.triggered = false;
         self.temp_end = 0;
         self.current_sample = 0;
+        self.last_speech_end = 0.0;
     }
 
     pub fn cfg(&self) -> ModelCfg {
@@ -86,7 +92,7 @@ impl VadIterator {
     }
 
     /// 喂一个窗口（长度须等于 cfg.frame：16k=512 / 8k=256），返回增量事件。
-    /// 语义逐行对应 utils_vad.py（v6.2.3）的 VADIterator.__call__。
+    /// 语义逐行对应 utils_vad.py（v6.3 + PR#805/#818）的 VADIterator.__call__。
     pub fn push(&mut self, chunk: &[f32]) -> Option<VadEvent> {
         let prob = self.vad.frame(chunk) as f64;
         self.step(prob, chunk.len() as i64)
@@ -105,10 +111,11 @@ impl VadIterator {
         }
         if prob >= self.threshold && !self.triggered {
             self.triggered = true;
+            // 左 pad 不得回填到上一段终点之前（PR#818；last_speech_end 初值 0 即原 max(0,..)）
             let speech_start = (self.current_sample as f64
                 - self.speech_pad_samples
                 - window as f64)
-                .max(0.0);
+                .max(self.last_speech_end);
             return Some(VadEvent::Start(speech_start as i64));
         }
         if prob < self.neg_threshold && self.triggered {
@@ -122,6 +129,7 @@ impl VadIterator {
                 self.temp_end as f64 + self.speech_pad_samples - window as f64;
             self.temp_end = 0;
             self.triggered = false;
+            self.last_speech_end = speech_end;
             return Some(VadEvent::End(speech_end as i64));
         }
         None

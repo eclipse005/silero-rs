@@ -8,6 +8,9 @@
   video_golden.json   RTFx（warmup 1 + 2 计时）
 """
 
+# 本地工具脚本：silero_vad 由 sys.path 注入（上游仓库路径），pyright 静态不可见。
+# pyright: reportMissingImports=false
+
 import glob
 import json
 import os
@@ -65,11 +68,13 @@ def vadit_events(model, wav, device):
 
 def main():
     torch.set_num_threads(1)
-    jit_cpu = torch.jit.load(os.path.join(ROOT, "models", "silero_vad.jit"), map_location="cpu")
-    jit_cuda = torch.jit.load(os.path.join(ROOT, "models", "silero_vad.jit"), map_location="cuda")
+    jit_path = os.path.join(ROOT, "src", "silero_vad", "data", "silero_vad.jit")
+    jit_cpu = torch.jit.load(jit_path, map_location="cpu")
+    jit_cuda = torch.jit.load(jit_path, map_location="cuda")
 
     out_json = {}
-    for p in sorted(glob.glob(os.path.join(VDIR, "v*.f32"))):
+    # 与 align.rs 的夹具选取保持一致：ref/video/*.f32 全部（跳过 *.probs*.f32）
+    for p in sorted(glob.glob(os.path.join(VDIR, "*.f32"))):
         base = p[: -len(".f32")]
         if base.endswith(".probs") or base.endswith(".probs_cuda"):
             continue

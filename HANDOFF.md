@@ -34,7 +34,7 @@ GTX 1070 单流 ≈ 1460（原 1104–1144）。公开 API 未变（`stream`/`fr
 
 | 项 | 值 |
 |---|---|
-| Python 原版仓库 | `D:\silero-vad`（Silero VAD v6.2.3 上游） |
+| Python 原版仓库 | `D:\silero-vad`（Silero VAD v6.3 上游） |
 | golden 基线工具 | `SILERO_PY_REPO` 环境变量，默认 `D:\silero-vad` |
 | 生成 golden 的脚本 | `export_for_rust.py`、`variant_baselines.py`、`video_golden.py`、`phase0_baseline.py` |
 | 原版运行环境 | PyTorch `2.8.0+cu128`，硬件加速 `NVIDIA P104-100` |
@@ -47,9 +47,9 @@ GTX 1070 单流 ≈ 1460（原 1104–1144）。公开 API 未变（`stream`/`fr
 
 **golden 数据位置**（全部已入库，直接读，不要重新生成）：
 
-- `ref/gate/<case>.{wav.f32, probs.f32, ts.i64}` — 12 个模型变体 × 短片段（**≤60s**，见 §6 警告）
-- `ref/gate/{half,jit16k,jit8k,op15,op16_16k,op16_8k,op18,openvino,sequence,st16k}/` — 各变体的冻结基线
-- `ref/video/v01..v08.{f32, probs.f32, probs_cuda.f32, ts.i64, ts_cuda.i64, vadit.i64}` — 真实媒体，8 段，最长 1525s
+- `ref/gate/<case>.{wav.f32, probs.f32, ts.i64}` — 7 个模型变体 × 短片段（**≤60s**，见 §6 警告）
+- `ref/gate/{jit16k,jit8k,op15,op16_16k,op16_8k,sequence,st16k}/`（v6.3 起上游删除了 op18/openvino/half 模型） — 各变体的冻结基线
+- `ref/video/*.{f32, probs.f32, probs_cuda.f32, ts.i64, ts_cuda.i64, vadit.i64}` — 真实媒体，189 段，最长 3792s
 - `ref/video/manifest.json`、`ref/video/video_golden.json`
 - `ref/*.safetensors` — 权重（`silero_vad_16k_jit.safetensors` 是 jit16k 及全部 ONNX 变体共享的 W_A）
 
@@ -188,15 +188,15 @@ GPU 的**硬件**超越函数不可复现：同一份 WGSL 在 Intel 与 NVIDIA 
 
 | 项 | 要求 | 现状 |
 |---|---|---|
-| 10 变体 gate | `ts=OK diff=OK`，prob diff ≤ ~1e-4 | PASS（最大 1.67e-5） |
-| 四路 align（8 段视频） | 时间戳 4-way 逐段精确相等 | **Intel PASS / NVIDIA PASS** |
+| 7 变体 gate | `ts=OK diff=OK`，prob diff ≤ 1.5e-4 | PASS（v6.3 权重，CPU 最大 3.43e-5 / GPU 最大 8.08e-5） |
+| 四路 align（189 段真实媒体） | 时间戳 4-way 逐段精确相等 | **Intel PASS / NVIDIA PASS** |
 | `cargo test` | 全绿 | PASS |
 | 逐位回归 | 优化后 GPU 概率流与旧实现 **byte-exact**（v01 47665 帧 + v02 25842 帧，`trace --dump` 比对） | PASS |
 | 修复前后对照 | Intel：22695 帧 >1e-5 → **7 帧**；时间戳 555 → **567 = golden** | — |
 
 ### ⚠️ 60s 用例抓不到这类缺陷
 
-`ref/gate/` 的 12 个变体 fixture **最长只有 60s**。发散要到 ~frame 13000 才放大到能翻转时间戳，
+`ref/gate/` 的 7 个变体 fixture **最长只有 60s**。发散要到 ~frame 13000 才放大到能翻转时间戳，
 所以**短用例全绿 ≠ 没有发散**。跨厂商改动必须跑长音频。
 
 ---
@@ -270,7 +270,7 @@ $env:SILERO_ADAPTER="NVIDIA"; cargo run --release --features gpu --bin bench
 $env:SILERO_ADAPTER="Intel";  cargo run --release --features gpu --bin align
 $env:SILERO_ADAPTER="NVIDIA"; cargo run --release --features gpu --bin align
 
-# —— 正确性：10 变体 gate ——
+# —— 正确性：7 变体 gate ——
 cargo run --release --bin gate -- --no-bench
 
 # —— 测试（含真实 GPU 的数值一致性 + 16 分钟长音频回归）——
@@ -342,7 +342,7 @@ $env:SILERO_ADAPTER="Intel"; cargo run --release --features gpu --bin align
 # 4. 长音频四路对齐 —— 独显（跨厂商改动必须两张卡都过）
 $env:SILERO_ADAPTER="NVIDIA"; cargo run --release --features gpu --bin align
 
-# 5. 10 变体 gate
+# 5. 7 变体 gate
 cargo run --release --bin gate -- --no-bench
 
 # 6. 性能对比

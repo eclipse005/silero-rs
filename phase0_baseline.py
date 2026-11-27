@@ -14,6 +14,9 @@ RTFx = 音频时长 / 墙钟。CUDA 数值不作为金标准（与 CPU 不逐位
     python wgpu/phase0_baseline.py --dump     # 只 dump 金标准
 """
 
+# 本地工具脚本：silero_vad 由 sys.path 注入（上游仓库路径），pyright 静态不可见。
+# pyright: reportMissingImports=false, reportPossiblyUnboundVariable=false
+
 import argparse
 import json
 import os
@@ -23,7 +26,9 @@ import wave
 
 import numpy as np
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 上游 Python 仓库（数据/夹具来源），可用环境变量覆盖。
+# 本脚本已从上游 wgpu/ 子目录搬到本仓库根目录，因此不能再由 __file__ 推导 ROOT。
+ROOT = os.environ.get("SILERO_PY_REPO", r"D:\silero-vad")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import torch  # noqa: E402
@@ -33,7 +38,9 @@ from silero_vad.utils_vad import (  # noqa: E402
 )
 
 JIT_PATH = os.path.join(ROOT, "src", "silero_vad", "data", "silero_vad.jit")
-REF_DIR = os.path.join(ROOT, "wgpu", "ref")
+REF_DIR = os.path.join(
+    os.environ.get("SILERO_RS_REPO", os.path.dirname(os.path.abspath(__file__))), "ref"
+)
 
 # (name, path, sr) —— 8k 分支不在移植范围内，仅 16k
 # datasets/vad_gate/ 来自 D:\mini_asr_data（FLEURS/MLS test 切分，16k mono float32 wav）
