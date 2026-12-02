@@ -101,29 +101,70 @@ pub fn expm1(x: f32) -> f32 {
     -1.0
 }
 
-/// 稳定形式 sigmoid（与 `wgsl_math.wgsl` 的 `tf_sigmoid` 对应）。
-pub fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        return 1.0 / (1.0 + exp(-x));
+/// 非正参数的无分支 `exp(x)`（`x <= 0.0`），与 `wgsl_math.wgsl` 的 `tf_exp_nonpos` 镜像。
+/// 消除溢出分支与多路提前返回，既避免 GPU warp 分歧又方便 CPU SIMD 化；结果与 [`exp`] 逐位一致。
+#[inline]
+pub fn exp_nonpos(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
     }
-    let e = exp(x);
-    e / (1.0 + e)
+    let xc = x.max(-103.972_09);
+    let nf = (xc * TF_INV_LN2).round_ties_even();
+    let r = (xc - nf * TF_LN2_HI) - nf * TF_LN2_LO;
+    let r2 = r * r;
+    let q = TF_Q0 + r * (TF_Q1 + r * (TF_Q2 + r * (TF_Q3 + r * (TF_Q4 + r * (TF_Q5 + r * TF_Q6)))));
+    let y = 1.0 + (r + r2 * q);
+    let ni = nf as i32;
+    let is_sub = ni < -126;
+    let exp_bits = if is_sub {
+        ((ni + 191).max(0) as u32) << 23
+    } else {
+        ((ni + 127) as u32) << 23
+    };
+    let scale = f32::from_bits(exp_bits);
+    let res = if is_sub {
+        (y * scale) * f32::from_bits(63u32 << 23)
+    } else {
+        y * scale
+    };
+    if x <= -103.972_09 { 0.0 } else { res }
 }
 
-/// `tanh(x) = -expm1(-2x) / (expm1(-2x) + 2)`（与 `wgsl_math.wgsl` 的 `tf_tanh` 对应）。
+/// 稳定无分支形式 sigmoid（与 `wgsl_math.wgsl` 的 `tf_sigmoid` 镜像）。
+/// 统一求 `e = exp(-|x|)` 后按符号选 `1/(1+e)` 或 `e/(1+e)`，与分支版逐位一致。
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    let e = exp_nonpos(-x.abs());
+    let denom = 1.0 + e;
+    if x >= 0.0 {
+        1.0 / denom
+    } else {
+        e / denom
+    }
+}
+
+/// 奇对称无分支 `tanh(x) = copysign(-expm1(-2|x|) / (expm1(-2|x|) + 2), x)`
+/// （与 `wgsl_math.wgsl` 的 `tf_tanh` 镜像）。
 ///
-/// **不能**写成 `2*sigmoid(2x) - 1`：sigmoid 在 0.5 附近的绝对舍入误差（~2^-25）
-/// 会被减法放大成相对误差，实测 x≈0.01 处可达 64 ULP。LSTM 的 gate 与 cell 值经常
-/// 落在 0 附近，那种病态会直接喂进递归。
+/// 统一折到 `xc = -2·min(|x|, 20) ∈ [-40, 0]`：`ni ∈ [-58, 0]` 既不溢出也无次正规数，
+/// 且 `ni == 0` 时 `s = 1.0 ⇒ s·m1 + (s - 1.0) == m1` 恒等，免去全部分支与相消误差。
+#[inline]
 pub fn tanh(x: f32) -> f32 {
-    if x >= 20.0 {
-        return 1.0;
+    if x.is_nan() {
+        return x;
     }
-    if x <= -20.0 {
-        return -1.0;
-    }
-    let u = expm1(-2.0 * x);
-    -u / (u + 2.0)
+    let ax = x.abs();
+    let xc = -2.0 * ax.min(20.0);
+    let nf = (xc * TF_INV_LN2).round_ties_even();
+    let r = (xc - nf * TF_LN2_HI) - nf * TF_LN2_LO;
+    let r2 = r * r;
+    let q = TF_Q0 + r * (TF_Q1 + r * (TF_Q2 + r * (TF_Q3 + r * (TF_Q4 + r * (TF_Q5 + r * TF_Q6)))));
+    let m1 = r + r2 * q;
+    let ni = nf as i32;
+    let s = f32::from_bits(((ni + 127) as u32) << 23);
+    let u = s * m1 + (s - 1.0);
+    let mag = if ax >= 20.0 { 1.0 } else { u.abs() / (u + 2.0) };
+    if x >= 0.0 { mag } else { -mag }
 }
 
 #[cfg(test)]

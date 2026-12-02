@@ -47,8 +47,7 @@ GTX 1070 单流 ≈ 1460（原 1104–1144）。公开 API 未变（`stream`/`fr
 
 **golden 数据位置**（全部已入库，直接读，不要重新生成）：
 
-- `ref/gate/<case>.{wav.f32, probs.f32, ts.i64}` — 7 个模型变体 × 短片段（**≤60s**，见 §6 警告）
-- `ref/gate/{jit16k,jit8k,op15,op16_16k,op16_8k,sequence,st16k}/`（v6.3 起上游删除了 op18/openvino/half 模型） — 各变体的冻结基线
+- `ref/gate/{jit16k,jit8k,op15,op16_16k,op16_8k,sequence,st16k}/`（v6.3 起上游删除了 op18/openvino/half 模型） — 7 个模型变体的冻结基线（短片段 **≤60s**，见 §6 警告）
 - `ref/video/*.{f32, probs.f32, probs_cuda.f32, ts.i64, ts_cuda.i64, vadit.i64}` — 真实媒体，189 段，最长 3792s
 - `ref/video/manifest.json`、`ref/video/video_golden.json`
 - `ref/*.safetensors` — 权重（`silero_vad_16k_jit.safetensors` 是 jit16k 及全部 ONNX 变体共享的 W_A）

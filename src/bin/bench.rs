@@ -5,10 +5,8 @@
 //!   SILERO_BACKEND=vulkan SILERO_ADAPTER=NVIDIA cargo run --release --features gpu --bin bench
 //!
 //! 输出两部分：
-//!   1) `debug_timing`：一个满 BATCH=512 批里每个 kernel 的 GPU 时间（相对占比有效）
+//!   1) `debug_timing`：一个满 BATCH=512 批里每个 kernel 的真实 GPU 时间（ms 与占比）
 //!   2) 端到端 RTFx：host 侧整段音频的墙钟吞吐，与 CPU 路径对照
-//!
-//! 注意：TIMESTAMP_QUERY 的时间戳周期按 1ns 近似，绝对值不可信，**看占比**。
 
 use silero_vad_wgpu::gpu_batch::GpuBatch;
 use silero_vad_wgpu::{SileroVad, Weights, CFG_16K};
@@ -123,7 +121,8 @@ fn main() {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let ms = v[v.len() / 2];
         println!(
-            "  {t:>6} {:>10} {ms:>12.4} {:>14.2}",
+            "  {t:>6} {:>10} {:>12.4} {:>14.2}",
+            TOTAL / t,
             ms / (TOTAL / t) as f64,
             ms * 1e3 / TOTAL as f64
         );

@@ -10,6 +10,7 @@
 //! - W_8k `ref/weights_jit8k.safetensors`：jit 8k 分支
 
 pub mod chunk;
+pub mod rfft;
 pub mod timestamps;
 pub mod transcendental;
 pub mod vad_iterator;
@@ -111,7 +112,7 @@ impl Weights {
                 }
             }
             Ok(data
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect())
         }
@@ -282,6 +283,7 @@ fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
 pub struct SileroVad {
     w: Weights,
     cfg: ModelCfg,
+    rfft: Option<rfft::RfftPlan>,
     wt1: Vec<f32>, // (128, 3, cutoff)
     wt2: Vec<f32>, // (64, 3, 128)
     wt3: Vec<f32>, // (64, 3, 64)
@@ -327,11 +329,13 @@ impl SileroVad {
             }
             out
         };
+        let rfft = rfft::RfftPlan::from_basis(&w.basis, cfg.n_fft);
         Ok(Self {
             wt1: transpose_w(&w.c1w, 128, cfg.cutoff),
             wt2: transpose_w(&w.c2w, 64, 128),
             wt3: transpose_w(&w.c3w, 64, 64),
             wt4: transpose_w(&w.c4w, 128, 64),
+            rfft,
             w,
             cfg,
             ctx: vec![0.0; cfg.ctx],
@@ -374,31 +378,42 @@ impl SileroVad {
         }
 
         // STFT → magnitude (t, cutoff) 行主序（t 主序直接喂 conv）
-        // SIMD 路径：re/im 融合单遍（共享 win 加载，累加顺序与各自 dot 相同）
-        let basis = &self.w.basis;
-        let simd = simd_enabled();
-        for p in 0..t {
-            let w0 = p * cfg.hop;
-            let win = &x[w0..w0 + cfg.n_fft];
-            if simd {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
+        // 优先走解析加窗 DFT 的 RFFT 快路径（~24× 降算量、免 264KB 基矩阵读取）；
+        // 自定义学习型 STFT 权重自动回退到通用 basis GEMV。
+        if let Some(ref plan) = self.rfft {
+            for p in 0..t {
+                let w0 = p * cfg.hop;
+                plan.magnitude(
+                    &x[w0..w0 + cfg.n_fft],
+                    &mut self.mag_t[p * cfg.cutoff..(p + 1) * cfg.cutoff],
+                );
+            }
+        } else {
+            let basis = &self.w.basis;
+            let simd = simd_enabled();
+            for p in 0..t {
+                let w0 = p * cfg.hop;
+                let win = &x[w0..w0 + cfg.n_fft];
+                if simd {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        for f in 0..cfg.cutoff {
+                            let bre = &basis[f * cfg.n_fft..(f + 1) * cfg.n_fft];
+                            let bim = &basis
+                                [(cfg.cutoff + f) * cfg.n_fft..(cfg.cutoff + f + 1) * cfg.n_fft];
+                            let (re, im) = dot2_avx2(win, bre, bim);
+                            self.mag_t[p * cfg.cutoff + f] = (re * re + im * im).sqrt();
+                        }
+                    }
+                } else {
                     for f in 0..cfg.cutoff {
-                        let bre = &basis[f * cfg.n_fft..(f + 1) * cfg.n_fft];
-                        let bim =
-                            &basis[(cfg.cutoff + f) * cfg.n_fft..(cfg.cutoff + f + 1) * cfg.n_fft];
-                        let (re, im) = dot2_avx2(win, bre, bim);
+                        let re = dot(win, &basis[f * cfg.n_fft..(f + 1) * cfg.n_fft]);
+                        let im = dot(
+                            win,
+                            &basis[(cfg.cutoff + f) * cfg.n_fft..(cfg.cutoff + f + 1) * cfg.n_fft],
+                        );
                         self.mag_t[p * cfg.cutoff + f] = (re * re + im * im).sqrt();
                     }
-                }
-            } else {
-                for f in 0..cfg.cutoff {
-                    let re = dot(win, &basis[f * cfg.n_fft..(f + 1) * cfg.n_fft]);
-                    let im = dot(
-                        win,
-                        &basis[(cfg.cutoff + f) * cfg.n_fft..(cfg.cutoff + f + 1) * cfg.n_fft],
-                    );
-                    self.mag_t[p * cfg.cutoff + f] = (re * re + im * im).sqrt();
                 }
             }
         }
@@ -574,7 +589,7 @@ pub fn get_speech_timestamps(
     params: &timestamps::TsParams,
 ) -> Vec<(i64, i64)> {
     let cfg = vad.cfg();
-    let frame = cfg.frame as usize;
+    let frame = cfg.frame;
     let n_frames = audio.len().div_ceil(frame);
     let mut buf = vec![0.0f32; frame];
     let mut probs = Vec::with_capacity(n_frames);

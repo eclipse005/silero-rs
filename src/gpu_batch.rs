@@ -23,8 +23,9 @@ pub const MAX_T: usize = 512;
 /// 每帧计算量仅 ~65K MAC，发射开销远大于计算；kernel 内 for 循环递归。
 const LSTM_CHUNK: usize = 32;
 
-// W 区域（f32 元素偏移/长度），与 gpu_batch.wgsl 的 OFF_* 注入一致
-const W_SIZES: [u64; 15] = [
+// W 区域（f32 元素偏移/长度），与 gpu_batch.wgsl 的 OFF_* 注入一致；
+// 末尾 384 个 f32 存放 RFFT-256 预计算旋转因子（stage_re[128] + stage_im[128] + unpack_re[64] + unpack_im[64]）
+const W_SIZES: [u64; 16] = [
     258 * 256,
     128 * 129 * 3,
     128,
@@ -40,6 +41,7 @@ const W_SIZES: [u64; 15] = [
     512,
     128,
     1,
+    384,
 ];
 
 fn w_offsets() -> Vec<u64> {
@@ -52,9 +54,22 @@ fn w_offsets() -> Vec<u64> {
     offs
 }
 
-const OFF_NAMES: [&str; 14] = [
-    "OFF_C1W", "OFF_C1B", "OFF_C2W", "OFF_C2B", "OFF_C3W", "OFF_C3B", "OFF_C4W", "OFF_C4B",
-    "OFF_WIH", "OFF_WHH", "OFF_BIH", "OFF_BHH", "OFF_FW", "OFF_FB",
+const OFF_NAMES: [&str; 15] = [
+    "OFF_C1W",
+    "OFF_C1B",
+    "OFF_C2W",
+    "OFF_C2B",
+    "OFF_C3W",
+    "OFF_C3B",
+    "OFF_C4W",
+    "OFF_C4B",
+    "OFF_WIH",
+    "OFF_WHH",
+    "OFF_BIH",
+    "OFF_BHH",
+    "OFF_FW",
+    "OFF_FB",
+    "OFF_RFFT_TW",
 ];
 
 // kind: 0=x 1=W 2=mag 3=e1 4=e2 5=e3 6=e4 7=gin 8=h 9=c 10=prob 11=h_all
@@ -62,16 +77,37 @@ const OFF_NAMES: [&str; 14] = [
 const BATCH_PIPELINES: [(&str, &[(u32, u8, bool, u8)]); 7] = [
     // 批量 kernel 一律经 b_w（binding 1，整个权重 concat）+ 注入偏移读权重；
     // binding 编号与 gpu_batch.wgsl 的全局声明一致
-    ("main_stft", &[(0, 0, true, 0), (1, 1, true, 0), (2, 2, false, 0)]),
-    ("main_conv1", &[(1, 1, true, 0), (2, 2, false, 0), (3, 3, false, 0)]),
-    ("main_conv2", &[(1, 1, true, 0), (3, 3, false, 0), (4, 4, false, 0)]),
-    ("main_conv3", &[(1, 1, true, 0), (4, 4, false, 0), (5, 5, false, 0)]),
-    ("main_conv4", &[(1, 1, true, 0), (5, 5, false, 0), (6, 6, false, 0)]),
-    ("main_gates_in", &[(1, 1, true, 0), (6, 6, false, 0), (7, 7, false, 0)]),
+    (
+        "main_stft",
+        &[(0, 0, true, 0), (1, 1, true, 0), (2, 2, false, 0)],
+    ),
+    (
+        "main_conv1",
+        &[(1, 1, true, 0), (2, 2, false, 0), (3, 3, false, 0)],
+    ),
+    (
+        "main_conv2",
+        &[(1, 1, true, 0), (3, 3, false, 0), (4, 4, false, 0)],
+    ),
+    (
+        "main_conv3",
+        &[(1, 1, true, 0), (4, 4, false, 0), (5, 5, false, 0)],
+    ),
+    (
+        "main_conv4",
+        &[(1, 1, true, 0), (5, 5, false, 0), (6, 6, false, 0)],
+    ),
+    (
+        "main_gates_in",
+        &[(1, 1, true, 0), (6, 6, false, 0), (7, 7, false, 0)],
+    ),
     // prob：每帧 1 个 workgroup(128)，读 h_all 快照 + 权重，写 prob。
     // h_all 在 shader 模块级声明为 read_write（lstm 要写），故此处也绑 rw ——
     // wgpu 仍会对 lstm(写)→prob(读) 的 storage 冒险插入 dispatch 间屏障
-    ("main_prob", &[(1, 1, true, 0), (12, 11, false, 0), (11, 10, false, 0)]),
+    (
+        "main_prob",
+        &[(1, 1, true, 0), (12, 11, false, 0), (11, 10, false, 0)],
+    ),
 ];
 
 // lstm chunk 的 (binding, kind)：1=W整块（含转置 whh，绝对偏移索引） 7=gin整块
@@ -95,10 +131,16 @@ pub struct GpuBatch {
     // 一层深流水线：已提交未读回的批
     inflight: Option<Inflight>,
     flip: usize,
-    // 调试计时（TIMESTAMP_QUERY）
-    ts_query: wgpu::QuerySet,
-    ts_resolve: wgpu::Buffer,
-    ts_map: wgpu::Buffer,
+    // 调试计时（TIMESTAMP_QUERY 按适配器能力可选启用）
+    ts: Option<TimestampResources>,
+    // STFT 基是否匹配解析加窗 DFT：true 走共享内存 RFFT-256，false 回退暴力 DFT
+    use_rfft: bool,
+}
+
+struct TimestampResources {
+    query: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    map: wgpu::Buffer,
 }
 
 struct Inflight {
@@ -114,20 +156,25 @@ impl GpuBatch {
         });
         let adapter = crate::gpu::pick_adapter(&instance);
         crate::gpu::maybe_log_adapter(&adapter);
-        // 本项目两张实测适配器（Intel iGPU / GTX 1070）均支持 1024（HANDOFF §4）；
-        // conv/lstm 的 workgroup 实际只用 64/256，这里仅留余量
-        let mut limits = wgpu::Limits::default();
-        limits.max_compute_invocations_per_workgroup = 1024;
-        limits.max_compute_workgroup_size_x = 1024;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("silero-batch"),
-                required_features: wgpu::Features::TIMESTAMP_QUERY,
-                required_limits: limits,
-                memory_hints: Default::default(),
-                ..Default::default()
-            }))
-            .expect("request_device failed");
+        // 通用 limits：所有 kernel 仅使用 <=256 线程/workgroup 与 <=16KB 共享内存，
+        // 保持 Limits::default() 以兼容所有 Vulkan/Metal/DX12/WebGPU 适配器；
+        // TIMESTAMP_QUERY 仅在适配器支持时按需启用。
+        let has_ts = adapter
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY);
+        let required_features = if has_ts {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("silero-batch"),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            memory_hints: Default::default(),
+            ..Default::default()
+        }))
+        .expect("request_device failed");
 
         use wgpu::util::DeviceExt;
         // conv 权重重排 [co][ic][k] → [co][k][ic]：conv 线程沿 ic 连续读权重。
@@ -160,9 +207,16 @@ impl GpuBatch {
                 w.whh[r * 128 + k]
             })
             .collect();
+        let use_rfft = crate::rfft::detect_dft_window(&w.basis, 256).is_some();
+        let (st_re, st_im, un_re, un_im) = crate::rfft::precompute_twiddles(256);
+        let mut rfft_tw = Vec::with_capacity(384);
+        rfft_tw.extend_from_slice(&st_re);
+        rfft_tw.extend_from_slice(&st_im);
+        rfft_tw.extend_from_slice(&un_re);
+        rfft_tw.extend_from_slice(&un_im);
         let w_all: Vec<f32> = [
-            &w.basis, &c1w, &w.c1b, &c2w, &w.c2b, &c3w, &w.c3b, &c4w, &w.c4b, &w.wih,
-            &whh_t, &w.bih, &w.bhh, &w.fw, &w.fb,
+            &w.basis, &c1w, &w.c1b, &c2w, &w.c2b, &c3w, &w.c3b, &c4w, &w.c4b, &w.wih, &whh_t,
+            &w.bih, &w.bhh, &w.fw, &w.fb, &rfft_tw,
         ]
         .into_iter()
         .flatten()
@@ -173,18 +227,77 @@ impl GpuBatch {
         let st = wgpu::BufferUsages::STORAGE;
         let st_dbg = st | wgpu::BufferUsages::COPY_SRC; // 中间量可读回（调试用）
         let buffers: Vec<wgpu::Buffer> = vec![
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("x"), size: t * 640 * 4, usage: st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("W"), contents: bytemuck_f32(&w_all), usage: st }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("mag"), size: t * 517 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("e1"), size: t * 513 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("e2"), size: t * 129 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("e3"), size: t * 65 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("e4"), size: t * 129 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("gin"), size: t * 576 * 4, usage: st_dbg, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("h"), size: 128 * 4, usage: st | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("c"), size: 128 * 4, usage: st | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("prob"), size: t * 64 * 4, usage: st | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some("h_all"), size: t * 128 * 4, usage: st, mapped_at_creation: false }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("x"),
+                size: t * 640 * 4,
+                usage: st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("W"),
+                contents: bytemuck_f32(&w_all),
+                usage: st,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mag"),
+                size: t * 517 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("e1"),
+                size: t * 513 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("e2"),
+                size: t * 129 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("e3"),
+                size: t * 65 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("e4"),
+                size: t * 129 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gin"),
+                size: t * 576 * 4,
+                usage: st_dbg,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("h"),
+                size: 128 * 4,
+                usage: st | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("c"),
+                size: 128 * 4,
+                usage: st | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("prob"),
+                size: t * 64 * 4,
+                usage: st | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("h_all"),
+                size: t * 128 * 4,
+                usage: st,
+                mapped_at_creation: false,
+            }),
         ];
         let staging: [wgpu::Buffer; 2] = [0, 1].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -276,23 +389,29 @@ impl GpuBatch {
             })
         };
 
-        let ts_query = device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("ts"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 16,
-        });
-        let ts_resolve = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ts_resolve"),
-            size: 16 * 8,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let ts_map = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ts_map"),
-            size: 16 * 8,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let ts = if has_ts {
+            Some(TimestampResources {
+                query: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("ts"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 16,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ts_resolve"),
+                    size: 16 * 8,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                map: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ts_map"),
+                    size: 16 * 8,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            })
+        } else {
+            None
+        };
 
         Self {
             device,
@@ -306,9 +425,8 @@ impl GpuBatch {
             pl_layout,
             inflight: None,
             flip: 0,
-            ts_query,
-            ts_resolve,
-            ts_map,
+            ts,
+            use_rfft,
         }
     }
 
@@ -339,7 +457,11 @@ impl GpuBatch {
         binds
             .iter()
             .map(|(b, kind, _, _)| {
-                let buf = if *kind == 0 { x_buf } else { &buffers[*kind as usize] };
+                let buf = if *kind == 0 {
+                    x_buf
+                } else {
+                    &buffers[*kind as usize]
+                };
                 // 批量 kernel（含 lstm/prob）都用绝对 OFF_* 偏移索引权重，
                 // W 必须绑整块 concat——子范围绑定会越界读 0（症状：prob 恒 0.5）
                 let size = if *kind == 1 {
@@ -398,15 +520,27 @@ impl GpuBatch {
 
         let mut enc = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("batch") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("batch"),
+            });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("batch"),
                 timestamp_writes: None,
             });
             let tt = t as u32;
-            let disps: [(usize, u32); 6] = [
-                (0, tt * 516),
+            // STFT：解析加窗 DFT 走共享内存 RFFT-256（每窗 1 个 workgroup(64)），否则回退暴力 DFT
+            pass.set_pipeline(&pipes[0]);
+            pass.set_bind_group(0, &self.batch_bgs[slot][0], &[]);
+            if self.use_rfft {
+                pass.dispatch_workgroups(tt * 4, 1, 1);
+            } else {
+                let n = tt * 516;
+                let nx = n.div_ceil(64).min(65535);
+                let ny = n.div_ceil(64).div_ceil(nx);
+                pass.dispatch_workgroups(nx, ny, 1);
+            }
+            let disps: [(usize, u32); 5] = [
                 (1, tt * 512),
                 (2, tt * 128),
                 (3, tt * 64),
@@ -438,7 +572,10 @@ impl GpuBatch {
         let copy_bytes = (t as u64) * 256;
         enc.copy_buffer_to_buffer(&self.buffers[10], 0, &self.staging[slot], 0, copy_bytes);
         self.queue.submit(Some(enc.finish()));
-        self.inflight = Some(Inflight { slot, bytes: copy_bytes });
+        self.inflight = Some(Inflight {
+            slot,
+            bytes: copy_bytes,
+        });
         self.flip ^= 1;
 
         // 3) 收割上一批（本批已在 GPU 上执行）
@@ -506,8 +643,7 @@ impl GpuBatch {
             let _ = self.device.poll(wgpu::PollType::Poll);
             std::hint::spin_loop();
         }
-        let view = self
-            .staging[slot]
+        let view = self.staging[slot]
             .slice(..copy_bytes)
             .get_mapped_range()
             .expect("map view");
@@ -524,12 +660,16 @@ impl GpuBatch {
     }
 
     /// 调试：GPU 时间戳逐 kernel 计时（跑一个满 BATCH=512 批，x 全填同一行）。
-    /// 返回 (阶段名, 毫秒)，时间戳周期按 ns 近似（相对占比有效）。
+    /// 返回 (阶段名, 毫秒)，使用 `queue.get_timestamp_period()` 按适配器真实周期换算。
     pub fn debug_timing(&mut self, x_row: &[f32]) -> Vec<(String, f64)> {
+        if self.ts.is_none() {
+            return Vec::new();
+        }
         let t = MAX_T;
         if !self.pipelines.contains_key(&t) {
             self.build_pipelines(t);
         }
+        let ts = self.ts.as_ref().unwrap();
         let pipes = &self.pipelines[&t];
         let mut bytes = vec![0u8; t * 640 * 4];
         for r in 0..t {
@@ -545,28 +685,33 @@ impl GpuBatch {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ts") });
         let mut ts_i = 0u32;
         let mut marks: Vec<(&str, u32, u32)> = Vec::new();
+        let tt = t as u32;
         let defs = [
-            ("stft", 0usize, 516u32),
-            ("conv1", 1, 512),
-            ("conv2", 2, 128),
-            ("conv3", 3, 64),
-            ("conv4", 4, 128),
-            ("gates_in", 5, 512),
+            ("stft", 0usize, tt * 516u32),
+            ("conv1", 1, tt * 512),
+            ("conv2", 2, tt * 128),
+            ("conv3", 3, tt * 64),
+            ("conv4", 4, tt * 128),
+            ("gates_in", 5, tt * 512),
         ];
         for (name, pi, n) in defs {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(name),
                 timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &self.ts_query,
+                    query_set: &ts.query,
                     beginning_of_pass_write_index: Some(ts_i),
                     end_of_pass_write_index: Some(ts_i + 1),
                 }),
             });
             pass.set_pipeline(&pipes[pi]);
             pass.set_bind_group(0, &self.batch_bgs[0][pi], &[]);
-            let nx = n.div_ceil(64).min(65535);
-            let ny = n.div_ceil(64).div_ceil(nx);
-            pass.dispatch_workgroups(nx, ny, 1);
+            if pi == 0 && self.use_rfft {
+                pass.dispatch_workgroups(tt * 4, 1, 1);
+            } else {
+                let nx = n.div_ceil(64).min(65535);
+                let ny = n.div_ceil(64).div_ceil(nx);
+                pass.dispatch_workgroups(nx, ny, 1);
+            }
             drop(pass);
             marks.push((name, ts_i, ts_i + 1));
             ts_i += 2;
@@ -575,7 +720,7 @@ impl GpuBatch {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("lstm"),
                 timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &self.ts_query,
+                    query_set: &ts.query,
                     beginning_of_pass_write_index: Some(ts_i),
                     end_of_pass_write_index: Some(ts_i + 1),
                 }),
@@ -593,36 +738,38 @@ impl GpuBatch {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("prob"),
                 timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &self.ts_query,
+                    query_set: &ts.query,
                     beginning_of_pass_write_index: Some(ts_i),
                     end_of_pass_write_index: Some(ts_i + 1),
                 }),
             });
             pass.set_pipeline(&pipes[6]);
             pass.set_bind_group(0, &self.batch_bgs[0][6], &[]);
-            pass.dispatch_workgroups(t as u32, 1, 1);
+            pass.dispatch_workgroups(tt, 1, 1);
             drop(pass);
             marks.push(("prob", ts_i, ts_i + 1));
             ts_i += 2;
         }
-        enc.resolve_query_set(&self.ts_query, 0..ts_i, &self.ts_resolve, 0);
-        enc.copy_buffer_to_buffer(&self.ts_resolve, 0, &self.ts_map, 0, ts_i as u64 * 8);
+        enc.resolve_query_set(&ts.query, 0..ts_i, &ts.resolve, 0);
+        enc.copy_buffer_to_buffer(&ts.resolve, 0, &ts.map, 0, ts_i as u64 * 8);
         self.queue.submit(Some(enc.finish()));
 
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = done.clone();
-        self.ts_map
+        ts.map
             .slice(..ts_i as u64 * 8)
             .map_async(wgpu::MapMode::Read, move |r| {
                 r.expect("map failed");
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         while !done.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            std::hint::spin_loop();
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
         }
-        let view = self
-            .ts_map
+        let view = ts
+            .map
             .slice(..ts_i as u64 * 8)
             .get_mapped_range()
             .expect("map view");
@@ -631,9 +778,16 @@ impl GpuBatch {
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
         drop(view);
-        self.ts_map.unmap();
-        marks.iter()
-            .map(|(name, b, e)| ((*name).to_string(), (raw[*e as usize] - raw[*b as usize]) as f64 / 1e6))
+        ts.map.unmap();
+        let period_ns = self.queue.get_timestamp_period() as f64;
+        marks
+            .iter()
+            .map(|(name, b, e)| {
+                (
+                    (*name).to_string(),
+                    raw[*e as usize].saturating_sub(raw[*b as usize]) as f64 * period_ns / 1e6,
+                )
+            })
             .collect()
     }
 
@@ -667,9 +821,13 @@ impl GpuBatch {
                 });
                 pass.set_pipeline(&pipes[pi]);
                 pass.set_bind_group(0, &self.batch_bgs[0][pi], &[]);
-                let nx = n.div_ceil(64).min(65535);
-                let ny = n.div_ceil(64).div_ceil(nx);
-                pass.dispatch_workgroups(nx, ny, 1);
+                if pi == 0 && self.use_rfft {
+                    pass.dispatch_workgroups(4, 1, 1);
+                } else {
+                    let nx = n.div_ceil(64).min(65535);
+                    let ny = n.div_ceil(64).div_ceil(nx);
+                    pass.dispatch_workgroups(nx, ny, 1);
+                }
             }
             let dbg = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dbg"),
@@ -722,42 +880,55 @@ impl GpuBatch {
             })
             .collect();
         src = src.replace("{LSTM_CHUNKS}", &chunks_src);
-        for (name, &off) in OFF_NAMES.iter().zip(offs[1..15].iter()) {
+        for (name, &off) in OFF_NAMES.iter().zip(offs[1..16].iter()) {
             src = src.replace(&format!("{{{}}}", name), &(off as u32).to_string());
         }
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpu_batch"),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpu_batch"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
         let mut pipes = Vec::new();
-        for (ep, binds) in BATCH_PIPELINES.iter() {
+        for (idx, (ep, binds)) in BATCH_PIPELINES.iter().enumerate() {
+            let actual_ep = if idx == 0 && self.use_rfft {
+                "main_stft_rfft"
+            } else {
+                *ep
+            };
             let bgl = Self::make_bgl(&self.device, binds);
-            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(ep),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(ep),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some(ep),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            let pl = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(actual_ep),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            let pipe = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(actual_ep),
+                    layout: Some(&pl),
+                    module: &shader,
+                    entry_point: Some(actual_ep),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
             pipes.push(pipe);
         }
         // lstm chunk pipelines（entry point lstm_chunk_i，D0 已烘进 shader）
         for i in 0..MAX_T.div_ceil(LSTM_CHUNK) {
             let ep = format!("lstm_chunk_{i}");
-            let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("lstm_chunk"),
-                layout: Some(&self.pl_layout),
-                module: &shader,
-                entry_point: Some(&ep),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            let pipe = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("lstm_chunk"),
+                    layout: Some(&self.pl_layout),
+                    module: &shader,
+                    entry_point: Some(&ep),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
             pipes.push(pipe);
         }
         self.pipelines.insert(t, pipes);

@@ -103,7 +103,7 @@ SILERO_BACKEND=vulkan SILERO_ADAPTER=NVIDIA cargo run --release --features gpu -
 ```
 
 **Cross-vendor changes must be validated on every adapter, and on long audio**: the
-10-variant gate only uses clips up to 60 s, which is not long enough to expose recurrence
+7-variant gate only uses clips up to 60 s, which is not long enough to expose recurrence
 instability. `src/bin/trace.rs` localises divergence for a given fixture
 (`trace video v01`), and `--dump` exports the probability stream for cross-adapter diffing.
 
@@ -111,7 +111,7 @@ instability. `src/bin/trace.rs` localises divergence for a given fixture
 
 ```bash
 cargo run --release --features gpu --bin trace -- gate test60s
-cargo run --release --features gpu --bin trace -- video v01 --framewise   # per-frame GpuVad path
+cargo run --release --features gpu --bin trace -- video v01
 ```
 
 ## License

@@ -1,13 +1,12 @@
 """从 JIT 模型导出 Rust 移植所需输入（权重 + 门禁数据）。
 
 1. 权重：直接取 silero_vad.jit 的 16k 分支参数（bit-exact 权威源），
-   写 wgpu/ref/silero_vad_16k_jit.safetensors。
-   注意：仓库自带的 silero_vad_16k.safetensors 与 JIT **不是同一份权重**
-   （conv/lstm 的 max_abs_diff ~1.0），不能作为移植权重源。
-2. 门禁数据：把 wgpu/ref/golden_*.npz 展开成 Rust 直读的裸文件：
-   gate/<name>.wav.f32   输入音频 f32 LE
-   gate/<name>.probs.f32 期望逐帧概率 f32 LE
-   gate/<name>.ts.i64    期望时间戳 (start,end) 对 i64 LE
+   写 ref/silero_vad_16k_jit.safetensors 与 assets/silero_vad_16k_jit.safetensors。
+   （注：v6.3 起上游 silero_vad_16k.safetensors 与 JIT 16k 权重已逐字节一致。）
+2. 门禁数据：把 ref/golden_*.npz 展开成 Rust 直读的裸文件：
+   gate/jit16k/<name>.wav.f32   输入音频 f32 LE
+   gate/jit16k/<name>.probs.f32 期望逐帧概率 f32 LE
+   gate/jit16k/<name>.ts.i64    期望时间戳 (start,end) 对 i64 LE
 """
 
 import glob

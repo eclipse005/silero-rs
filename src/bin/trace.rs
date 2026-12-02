@@ -53,7 +53,7 @@ fn main() {
             )
         }
         _ => {
-            let d = root.join("ref").join("gate");
+            let d = root.join("ref").join("gate").join("jit16k");
             (
                 d.join(format!("{name}.wav.f32")),
                 d.join(format!("{name}.probs.f32")),

@@ -97,24 +97,45 @@ fn tf_expm1(x: f32) -> f32 {
     return -1.0;
 }
 
-/// 数值稳定形式的 sigmoid：x >= 0 走 1/(1+e^-x)，x < 0 走 e^x/(1+e^x)，
-/// 避免 exp(-x) 在 x 很负时溢出成 inf。
-fn tf_sigmoid(x: f32) -> f32 {
-    if (x >= 0.0) {
-        return 1.0 / (1.0 + tf_exp(-x));
-    }
-    let e = tf_exp(x);
-    return e / (1.0 + e);
+/// 非正参数的无分支 `exp(x)`（`x <= 0.0`），供 `tf_sigmoid` 消除 warp 分歧。
+fn tf_exp_nonpos(x: f32) -> f32 {
+    let xc = max(x, -103.97209);
+    let nf = round(xc * TF_INV_LN2);
+    let r = (xc - nf * TF_LN2_HI) - nf * TF_LN2_LO;
+    let r2 = r * r;
+    let q = TF_Q0 + r * (TF_Q1 + r * (TF_Q2 + r * (TF_Q3 + r * (TF_Q4 + r * (TF_Q5 + r * TF_Q6)))));
+    let y = 1.0 + (r + r2 * q);
+    let ni = i32(nf);
+    let is_sub = ni < -126;
+    let exp_bits = select(u32(ni + 127), u32(max(ni + 191, 0)), is_sub) << 23u;
+    let scale = bitcast<f32>(exp_bits);
+    let res_norm = y * scale;
+    let res_sub = (y * scale) * bitcast<f32>(63u << 23u);
+    let res = select(res_norm, res_sub, is_sub);
+    return select(res, 0.0, x <= -103.97209);
 }
 
-/// tanh(x) = -expm1(-2x) / (expm1(-2x) + 2)。
-///
-/// **不能**用 `2·sigmoid(2x) - 1`：sigmoid 在 0.5 附近的绝对舍入误差（~2^-25）
-/// 会被减法放大成相对误差，实测 x≈0.01 处可达 64 ULP。LSTM 的 gate 与 cell 值
-/// 经常落在 0 附近，那种病态会直接喂进递归。
+/// 数值稳定无分支 sigmoid：统一求 `e = exp(-|x|)` 后按符号选 `1/(1+e)` 或 `e/(1+e)`，
+/// 与旧分支版逐位一致，消除 warp 内正负输入并存时的两倍串行开销。
+fn tf_sigmoid(x: f32) -> f32 {
+    let e = tf_exp_nonpos(-abs(x));
+    let denom = 1.0 + e;
+    return select(e / denom, 1.0 / denom, x >= 0.0);
+}
+
+/// 奇对称无分支 `tanh(x)`：统一折到 `xc = -2·min(|x|, 20) ∈ [-40, 0]`，
+/// `ni ∈ [-58, 0]` 无溢出/无次正规，且 `ni == 0` 时 `s = 1.0 ⇒ s·m1 + (s-1) == m1` 恒等。
 fn tf_tanh(x: f32) -> f32 {
-    if (x >= 20.0) { return 1.0; }    // tanh(20) 在 f32 下已是精确的 1.0
-    if (x <= -20.0) { return -1.0; }
-    let u = tf_expm1(-2.0 * x);
-    return -u / (u + 2.0);
+    let ax = abs(x);
+    let xc = -2.0 * min(ax, 20.0);
+    let nf = round(xc * TF_INV_LN2);
+    let r = (xc - nf * TF_LN2_HI) - nf * TF_LN2_LO;
+    let r2 = r * r;
+    let q = TF_Q0 + r * (TF_Q1 + r * (TF_Q2 + r * (TF_Q3 + r * (TF_Q4 + r * (TF_Q5 + r * TF_Q6)))));
+    let m1 = r + r2 * q;
+    let ni = i32(nf);
+    let s = bitcast<f32>(u32(ni + 127) << 23u);
+    let u = s * m1 + (s - 1.0);
+    let mag = select(abs(u) / (u + 2.0), 1.0, ax >= 20.0);
+    return select(-mag, mag, x >= 0.0);
 }

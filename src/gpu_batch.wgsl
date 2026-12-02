@@ -43,8 +43,89 @@ const OFF_BIH: u32 = {OFF_BIH}u;
 const OFF_BHH: u32 = {OFF_BHH}u;
 const OFF_FW: u32 = {OFF_FW}u;
 const OFF_FB: u32 = {OFF_FB}u;
+const OFF_RFFT_TW: u32 = {OFF_RFFT_TW}u;
 
-// ---------- 批量 STFT：x(BATCH*640) → mag(BATCH*517，行内 (p,f)) ----------
+// ---------- 批量 STFT（RFFT-256 快路径，每窗 1 个 workgroup(64)） ----------
+// 128 点复数 FFT 在 1 KB 共享内存中完成，全员 64 线程 100% 活跃，旋转因子由 host f64 预计算，
+// 零硬件三角函数依赖、跨厂商数值稳定。
+var<workgroup> fft_r: array<f32, 128>;
+var<workgroup> fft_i: array<f32, 128>;
+
+fn rev7(x: u32) -> u32 {
+    return reverseBits(x) >> 25u;
+}
+
+@compute @workgroup_size(64)
+fn main_stft_rfft(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let win_idx = wgid.x;
+    if (win_idx >= BATCH * 4u) { return; }
+    let t = win_idx / 4u;
+    let p = win_idx % 4u;
+    let lid = lid_v.x;
+    let w0 = t * 640u + p * 128u;
+
+    // 256 实采样加 Hann 窗（b_w[0..256]）→ 128 复数（偶实奇虚）并按 7-bit 逆序写入共享内存
+    let j0 = lid;
+    let d0 = rev7(j0);
+    fft_r[d0] = b_x[w0 + j0 * 2u] * b_w[j0 * 2u];
+    fft_i[d0] = b_x[w0 + j0 * 2u + 1u] * b_w[j0 * 2u + 1u];
+
+    let j1 = lid + 64u;
+    let d1 = rev7(j1);
+    fft_r[d1] = b_x[w0 + j1 * 2u] * b_w[j1 * 2u];
+    fft_i[d1] = b_x[w0 + j1 * 2u + 1u] * b_w[j1 * 2u + 1u];
+    workgroupBarrier();
+
+    // 7 级基-2 蝶形（128 点复数 FFT，64 线程各算 1 对蝶形）
+    for (var s = 0u; s < 7u; s = s + 1u) {
+        let half = 1u << s;
+        let group = lid >> s;
+        let pos = lid & (half - 1u);
+        let a = (group << (s + 1u)) + pos;
+        let b = a + half;
+        let ur = fft_r[a]; let ui = fft_i[a];
+        let vr = fft_r[b]; let vi = fft_i[b];
+        let wr = b_w[OFF_RFFT_TW + half + pos];
+        let wi = b_w[OFF_RFFT_TW + 128u + half + pos];
+        let tr = vr * wr - vi * wi;
+        let ti = vr * wi + vi * wr;
+        fft_r[a] = ur + tr; fft_i[a] = ui + ti;
+        fft_r[b] = ur - tr; fft_i[b] = ui - ti;
+        workgroupBarrier();
+    }
+
+    // 实数解包：128 复频点 → 129 幅度谱
+    let out_base = t * 517u + p * 129u;
+    if (lid == 0u) {
+        let r0 = fft_r[0]; let i0 = fft_i[0];
+        b_mag[out_base] = abs(r0 + i0);
+        b_mag[out_base + 128u] = abs(r0 - i0);
+        let rq = fft_r[64]; let iq = fft_i[64];
+        b_mag[out_base + 64u] = sqrt(rq * rq + iq * iq);
+    } else {
+        let k = lid;       // 1..63
+        let nk = 128u - k; // 127..65
+        let ar = fft_r[k];  let ai = fft_i[k];
+        let br = fft_r[nk]; let bi = fft_i[nk];
+        let ev_r = 0.5 * (ar + br);
+        let ev_i = 0.5 * (ai - bi);
+        let od_r = 0.5 * (ai + bi);
+        let od_i = -0.5 * (ar - br);
+        let wr = b_w[OFF_RFFT_TW + 256u + k];
+        let wi = b_w[OFF_RFFT_TW + 320u + k];
+        let tr = wr * od_r - wi * od_i;
+        let ti = wr * od_i + wi * od_r;
+        let r1 = ev_r + tr; let i1 = ev_i + ti;
+        let r2 = ev_r - tr; let i2 = ev_i - ti;
+        b_mag[out_base + k] = sqrt(r1 * r1 + i1 * i1);
+        b_mag[out_base + nk] = sqrt(r2 * r2 + i2 * i2);
+    }
+}
+
+// ---------- 批量 STFT（通用回退路径：自定义非 DFT 基矩阵） ----------
 @compute @workgroup_size(64)
 fn main_stft(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let idx = gid.y * nw.x * 64u + gid.x;
