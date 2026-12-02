@@ -165,14 +165,33 @@ fn main() {
         cruns.push(dur / t0.elapsed().as_secs_f64());
     }
     cruns.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let cpu = cruns[cruns.len() / 2];
+    let cpu_frame = cruns[cruns.len() / 2];
+
+    let _ = host.stream(&wav);
+    let mut bruns = Vec::new();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        std::hint::black_box(host.stream(&wav));
+        bruns.push(dur / t0.elapsed().as_secs_f64());
+    }
+    bruns.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let cpu_batch = bruns[bruns.len() / 2];
 
     println!("end-to-end RTFx (median of 3, v01 = {dur:.0}s):");
-    println!("  CPU (1 thread) : {cpu:>8.0}");
-    println!("  GPU (wgpu)     : {gpu:>8.0}   ({:.2}x CPU)", gpu / cpu);
+    println!("  CPU (1T frame)  : {cpu_frame:>8.0}");
     println!(
-        "  per-frame: cpu {:.1}us  gpu {:.1}us",
-        1e6 / cpu / 31.25,
+        "  CPU (1T batched): {cpu_batch:>8.0}   ({:.2}x frame)",
+        cpu_batch / cpu_frame
+    );
+    println!(
+        "  GPU (wgpu)      : {gpu:>8.0}   ({:.2}x frame, {:.2}x batched)",
+        gpu / cpu_frame,
+        gpu / cpu_batch
+    );
+    println!(
+        "  per-frame: cpu_frame {:.1}us  cpu_batch {:.1}us  gpu {:.1}us",
+        1e6 / cpu_frame / 31.25,
+        1e6 / cpu_batch / 31.25,
         1e6 / gpu / 31.25
     );
 }

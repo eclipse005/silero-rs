@@ -14,13 +14,13 @@ pub const TF_LN2_LO: f32 = 1.428_606_8e-6;
 pub const TF_INV_LN2: f32 = 1.442_695;
 
 // exp(r) = 1 + r + r²·Q(r)，Q = Σ_{k=0..6} r^k / (k+2)!
-const TF_Q0: f32 = 0.5;                            // 1/2!
-const TF_Q1: f32 = 1.666_666_6e-1;                 // 1/3!
-const TF_Q2: f32 = 4.166_666_5e-2;                 // 1/4!
-const TF_Q3: f32 = 8.333_333e-3;                   // 1/5!
-const TF_Q4: f32 = 1.388_888_9e-3;                 // 1/6!
-const TF_Q5: f32 = 1.984_127e-4;                   // 1/7!
-const TF_Q6: f32 = 2.480_158_7e-5;                 // 1/8!
+pub const TF_Q0: f32 = 0.5; // 1/2!
+pub const TF_Q1: f32 = 1.666_666_6e-1; // 1/3!
+pub const TF_Q2: f32 = 4.166_666_5e-2; // 1/4!
+pub const TF_Q3: f32 = 8.333_333e-3; // 1/5!
+pub const TF_Q4: f32 = 1.388_888_9e-3; // 1/6!
+pub const TF_Q5: f32 = 1.984_127e-4; // 1/7!
+pub const TF_Q6: f32 = 2.480_158_7e-5; // 1/8!
 
 /// 只用 `+ - * /` 的 `exp`（跨厂商逐位一致，见 `wgsl_math.wgsl` 头注）。
 pub fn exp(x: f32) -> f32 {
@@ -127,7 +127,11 @@ pub fn exp_nonpos(x: f32) -> f32 {
     } else {
         y * scale
     };
-    if x <= -103.972_09 { 0.0 } else { res }
+    if x <= -103.972_09 {
+        0.0
+    } else {
+        res
+    }
 }
 
 /// 稳定无分支形式 sigmoid（与 `wgsl_math.wgsl` 的 `tf_sigmoid` 镜像）。
@@ -164,7 +168,11 @@ pub fn tanh(x: f32) -> f32 {
     let s = f32::from_bits(((ni + 127) as u32) << 23);
     let u = s * m1 + (s - 1.0);
     let mag = if ax >= 20.0 { 1.0 } else { u.abs() / (u + 2.0) };
-    if x >= 0.0 { mag } else { -mag }
+    if x >= 0.0 {
+        mag
+    } else {
+        -mag
+    }
 }
 
 #[cfg(test)]
@@ -210,10 +218,7 @@ mod tests {
         while x <= 30.0 {
             let s = sigmoid(x);
             let s_ref = 1.0 / (1.0 + (-x).exp());
-            assert!(
-                (s - s_ref).abs() <= 2e-7,
-                "sigmoid({x}) = {s} vs {s_ref}"
-            );
+            assert!((s - s_ref).abs() <= 2e-7, "sigmoid({x}) = {s} vs {s_ref}");
             let t = tanh(x);
             let t_ref = x.tanh();
             assert!((t - t_ref).abs() <= 2e-7, "tanh({x}) = {t} vs {t_ref}");
